@@ -1,246 +1,143 @@
-import html
-import json
+import asyncio
 import logging
 import os
-import re
-import time
-from pathlib import Path
-from urllib.request import Request, urlopen
-from urllib.error import HTTPError, URLError
+from datetime import datetime, timezone
+from telethon import TelegramClient, errors, functions, types, utils
+from telethon.sessions import StringSession
+from telethon.extensions import html
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger('monolit')
 CATALOG = 'https://t.me/+H5E_lkfVzCAxZDUy'
 RULES = 'https://t.me/c/3998804935/1'
 PACKS = ('tovarka_mereja', 'FinanceEmoji', 'MickeyMouseEmoji')
-EMOJIS = {'FIRE': '🔥', 'ROCKET': '🚀', 'RIGHT': '👉', 'LEFT': '👈', 'MAIL': '📩'}
+WELCOME = f'''🔥 <b>Вітаємо</b> у <b>MONOLIT STORE</b> 🔥
+Ваше звернення отримано — скидайте в чат що обрали.
 
+🚀 Весь актуальний асортимент зібрано у нашому основному каталозі:
 
-def load_env():
-    path = Path(__file__).with_name('.env')
-    if path.exists():
-        for line in path.read_text(encoding='utf-8-sig').splitlines():
-            if not line.strip() or line.lstrip().startswith('#') or '=' not in line:
-                continue
-            key, value = line.split('=', 1)
-            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+👉 <a href="{CATALOG}"><b>ЖМАКАЙ</b></a> 👈
 
+Ми працюємо у форматі індивідуального байєр-викупу напряму з фабрик. Щоб ознайомитися з правилами оплати та термінами доставки, переходьте сюди:
 
-class APIError(Exception):
-    def __init__(self, method, code, description, retry_after=0):
-        super().__init__(f'{method}: {code} {description}')
-        self.code = code
-        self.retry_after = retry_after
+👉 <a href="{RULES}"><b>НАТИСКАЙ</b></a> 👈
 
+Кидайте сюди скріншот або фото речі, яка вас зацікавила, та ваші заміри! І напишіть, будь ласка, де саме ви про нас дізналися:
 
-def api(token, method, **params):
-    req = Request(f'https://api.telegram.org/bot{token}/{method}',
-                  data=json.dumps(params).encode('utf-8'),
-                  headers={'Content-Type': 'application/json'})
-    while True:
-        try:
-            with urlopen(req, timeout=50) as response:
-                result = json.load(response)
-        except HTTPError as exc:
-            try:
-                result = json.load(exc)
-            except (ValueError, OSError):
-                result = {'error_code': exc.code, 'description': 'HTTP error'}
-            result.setdefault('error_code', exc.code)
-        except (URLError, TimeoutError, OSError, ValueError):
-            raise APIError(method, 0, 'network or response error') from None
-        if result.get('ok'):
-            return result['result']
-        err = APIError(method, result.get('error_code', 0), result.get('description', 'unknown error'),
-                       result.get('parameters', {}).get('retry_after', 0))
-        if err.code == 429:
-            delay = max(1, int(err.retry_after or 30))
-            log.warning('Telegram rate limit: pause %s seconds (%s)', delay, method)
-            time.sleep(delay + 1)
-            # Do not retry an expired unsolicited join-request message blindly:
-            # Telegram itself checks whether the temporary chat is still accessible.
-            continue
-        raise err
+<b>Instagram / TikTok / OLX</b>? 📩'''
 
-
-def emoji_map(call):
+async def emoji_map(client, premium):
     result = {}
     if os.getenv('CUSTOM_EMOJI', '1') == '0':
         return result
     for pack in PACKS:
         try:
-            stickers = call('getStickerSet', name=pack)['stickers']
-        except (APIError, KeyError) as exc:
-            log.warning('Emoji pack %s unavailable: %s', pack, exc)
-            continue
-        for s in stickers:
-            base = s.get('emoji', '').replace('\ufe0f', '')
-            if not (s.get('is_animated') or s.get('is_video')) or not s.get('custom_emoji_id'):
-                continue
-            for key, val in EMOJIS.items():
-                if base == val:
-                    result.setdefault(key, (s['custom_emoji_id'], s['emoji']))
-    for key, base in EMOJIS.items():
-        override = os.getenv('EMOJI_' + key, '').strip()
-        if override:
-            if re.fullmatch(r'\d+', override):
-                result[key] = (override, base)
-            else:
-                log.warning('Invalid EMOJI_%s; automatic selection retained', key)
-        if key in result:
-            log.info('Emoji %s selected: %s', key, result[key][0])
-        else:
-            log.info('Emoji %s: standard fallback', key)
-    return result
-
-
-def welcome(catalog=CATALOG, rules=RULES, custom=None):
-    custom = custom or {}
-    def e(key):
-        if key in custom:
-            ident, alt = custom[key]
-            return f'<tg-emoji emoji-id="{html.escape(str(ident), quote=True)}">{html.escape(alt)}</tg-emoji>'
-        return EMOJIS[key]
-    return (
-        f'{e("FIRE")} <b>Вітаємо</b> у <b>MONOLIT STORE</b> {e("FIRE")}\n'
-        'Ваше звернення отримано — скидайте в чат що обрали.\n\n'
-        f'{e("ROCKET")} Весь актуальний асортимент зібрано у нашому основному каталозі:\n\n'
-        f'{e("RIGHT")} <a href="{html.escape(catalog, quote=True)}"><b>ЖМАКАЙ</b></a> {e("LEFT")}\n\n'
-        'Ми працюємо у форматі індивідуального байєр-викупу напряму з фабрик. '
-        'Щоб ознайомитися з правилами оплати та термінами доставки, переходьте сюди:\n\n'
-        f'{e("RIGHT")} <a href="{html.escape(rules, quote=True)}"><b>НАТИСКАЙ</b></a> {e("LEFT")}\n\n'
-        'Кидайте сюди скріншот або фото речі, яка вас зацікавила, та ваші заміри! '
-        'І напишіть, будь ласка, де саме ви про нас дізналися:\n\n'
-        f'<b>Instagram / TikTok / OLX</b>? {e("MAIL")}'
-    )
-
-
-def send_welcome(call, chat_id, catalog, rules, custom, manager=''):
-    params = dict(chat_id=chat_id, parse_mode='HTML',
-                  link_preview_options={'url': catalog, 'is_disabled': False})
-    if manager:
-        params['reply_markup'] = {'inline_keyboard': [[{'text': 'Написати менеджеру', 'url': manager}]]}
-    try:
-        result = call('sendMessage', text=welcome(catalog, rules, custom), **params)
-    except APIError as exc:
-        # Retry only a definite bad-request failure, not ambiguous network failures.
-        if not custom or exc.code != 400:
+            stickers = await client(functions.messages.GetStickerSetRequest(types.InputStickerSetShortName(pack), hash=0))
+        except errors.FloodWaitError:
             raise
-        log.warning('Custom emoji message rejected; sending standard emoji version: %s', exc)
-        result = call('sendMessage', text=welcome(catalog, rules), **params)
-    if custom and not any(e.get('type') == 'custom_emoji' for e in result.get('entities', [])):
-        log.info('Telegram returned no custom emoji entities; check Premium or bot eligibility')
+        except errors.RPCError as exc:
+            log.warning('Emoji pack %s: %s', pack, type(exc).__name__)
+            continue
+        for doc in getattr(stickers, 'documents', []):
+            if getattr(doc, 'mime_type', '') not in ('application/x-tgsticker', 'video/webm'):
+                continue
+            for attr in getattr(doc, 'attributes', []):
+                if isinstance(attr, types.DocumentAttributeCustomEmoji) and attr.alt in '🔥🚀👉👈📩' and (premium or attr.free):
+                    result.setdefault(attr.alt, doc.id)
+    log.info('Animated emoji types available: %s/5', len(result))
     return result
 
+def message(emoji):
+    text, entities = html.parse(WELCOME)
+    offset = 0
+    for ch in text:
+        size = len(ch.encode('utf-16-le')) // 2
+        if ch in emoji:
+            entities.append(types.MessageEntityCustomEmoji(offset=offset, length=size, document_id=emoji[ch]))
+        offset += size
+    entities.sort(key=lambda e: (e.offset, -e.length))
+    return text, entities
 
-def process(update, call, target, catalog, rules, custom, delay, manager='', manager_chat=0, sleep=time.sleep):
-    join = update.get('chat_join_request')
-    if join:
-        chat = join['chat']
-        if chat['id'] != target:
-            log.info('Заявка в другом чате: %s; CHAT_ID=%s; пропущена', chat.get('title'), chat['id'])
-            return
-        try:
-            if time.time() - join['date'] < 285:
-                send_welcome(call, join['user_chat_id'], catalog, rules, custom, manager)
-                log.info('Приветствие отправлено')
-            else:
-                log.warning('Заявка старше окна отправки приветствия; только одобрение')
-        except APIError as exc:
-            log.warning('Приветствие не отправлено: %s', exc)
-        log.info('Пауза перед одобрением: %s сек.', delay)
-        sleep(delay)
-        try:
-            call('approveChatJoinRequest', chat_id=chat['id'], user_id=join['from']['id'])
-            log.info('Заявка одобрена')
-        except APIError as exc:
-            log.warning('Заявка не одобрена: %s', exc)
-        return
-    member = update.get('my_chat_member')
-    if member:
-        chat = member['chat']
-        log.info('Чат: %s; CHAT_ID=%s; статус бота: %s', chat.get('title'), chat['id'], member['new_chat_member']['status'])
-        return
-    incoming = update.get('message', {})
-    if incoming.get('chat', {}).get('type') != 'private':
-        return
-    cid = incoming['chat']['id']
-    txt = incoming.get('text', '')
-    try:
-        if txt == '/id':
-            call('sendMessage', chat_id=cid, text=f'Ваш ID: {cid}')
-        elif txt.startswith('/emojiids'):
-            entities = [e for e in incoming.get('entities', []) if e.get('type') == 'custom_emoji']
-            if entities:
-                call('sendMessage', chat_id=cid, text='\n'.join(e['custom_emoji_id'] for e in entities))
-            else:
-                call('sendMessage', chat_id=cid, text='Надішліть /emojiids та потрібні кастомні емодзі одним повідомленням.')
-        elif txt.split(maxsplit=1)[0:1] == ['/start']:
-            send_welcome(call, cid, catalog, rules, custom, manager)
-        elif manager_chat and cid != manager_chat:
-            call('forwardMessage', chat_id=manager_chat, from_chat_id=cid, message_id=incoming['message_id'])
-        elif manager_chat and cid == manager_chat and incoming.get('reply_to_message'):
-            original = incoming['reply_to_message'].get('forward_origin', {})
-            recipient = original.get('sender_user', {}).get('id') if original.get('type') == 'user' else None
-            if recipient and recipient != manager_chat:
-                call('copyMessage', chat_id=recipient, from_chat_id=cid, message_id=incoming['message_id'])
-    except APIError as exc:
-        log.warning('Ошибка обработки личного сообщения: %s', exc)
+async def pending(client, peer):
+    return await client(functions.messages.GetChatInviteImportersRequest(peer=peer, requested=True, offset_date=None, offset_user=types.InputUserEmpty(), limit=100))
 
-
-def main():
-    load_env()
-    token = os.environ.get('BOT_TOKEN', '').strip()
-    if not re.fullmatch(r'\d+:[A-Za-z0-9_-]+', token):
-        raise SystemExit('Укажите BOT_TOKEN в Railway → сервис → Variables и нажмите Deploy.')
-    try:
-        target = int(os.environ.get('CHAT_ID', '0'))
-        delay = int(os.environ.get('JOIN_DELAY_SECONDS', '10'))
-        manager_chat = int(os.environ.get('MANAGER_CHAT_ID', '0'))
-        if not 1 <= delay <= 120:
-            raise ValueError
-    except ValueError:
-        raise SystemExit('CHAT_ID и MANAGER_CHAT_ID — целые числа; JOIN_DELAY_SECONDS — от 1 до 120.') from None
-    catalog = os.getenv('CATALOG_URL', CATALOG).strip() or CATALOG
-    rules = os.getenv('RULES_URL', RULES).strip() or RULES
-    manager = os.getenv('MANAGER_URL', '').strip()
-    if 'REPLACE' in manager or manager == 'https://t.me/МЕНЕДЖЕР':
-        manager = ''
-    if not all(u.startswith('https://') for u in (catalog, rules)) or (manager and not manager.startswith('https://')):
-        raise SystemExit('Ссылки должны начинаться с https://')
-    call = lambda method, **kw: api(token, method, **kw)
-    try:
-        me = call('getMe')
-        if call('getWebhookInfo').get('url'):
-            raise SystemExit('У бота уже есть webhook. Используйте отдельный токен или отключите старый webhook вручную.')
-        if target:
-            member = call('getChatMember', chat_id=target, user_id=me['id'])
-            if member['status'] != 'creator' and not (member['status'] == 'administrator' and member.get('can_invite_users')):
-                raise SystemExit('Бот должен быть администратором целевого чата с правом приглашать пользователей.')
-    except APIError as exc:
-        raise SystemExit(str(exc)) from None
-    custom = emoji_map(call)
-    log.info('Бот @%s запущен; CHAT_ID=%s; пауза=%s сек.', me['username'], target, delay)
-    if not target:
-        log.info('Режим настройки: заявки не одобряются. Добавьте бота в чат или измените его права, чтобы увидеть CHAT_ID в логах.')
-    offset = None
+async def run(client):
+    me = await client.get_me()
+    if me.bot:
+        raise RuntimeError('Use a manager account, not a bot token')
+    chat_id = int(os.getenv('CHAT_ID', '-1003654905949'))
+    delay = max(10, int(os.getenv('JOIN_DELAY_SECONDS', '10')))
+    peer = None
+    async for dialog in client.iter_dialogs():
+        if dialog.id == chat_id:
+            peer = dialog.input_entity
+            break
+    if peer is None:
+        raise RuntimeError('Channel not found in manager dialogs; check CHAT_ID')
+    await pending(client, peer)  # verify admin access before starting
+    emoji = await emoji_map(client, bool(getattr(me, 'premium', False)))
+    text, entities = message(emoji)
+    _, fallback = message({})
+    cutoff = datetime.now(timezone.utc).replace(microsecond=0)
+    processed = set()
+    log.info('READY: channel %s; delay %ss; only requests arriving after startup', chat_id, delay)
     while True:
         try:
-            params = {'timeout': 30, 'allowed_updates': ['chat_join_request', 'my_chat_member', 'message']}
-            if offset is not None:
-                params['offset'] = offset
-            for update in call('getUpdates', **params):
+            data = await pending(client, peer)
+            users = {u.id: u for u in data.users}
+            queue = sorted((r for r in data.importers if r.date >= cutoff and (r.user_id, r.date) not in processed), key=lambda r: r.date)
+            if not queue:
+                await asyncio.sleep(15)
+                continue
+            for request in queue:
+                key = (request.user_id, request.date)
+                if request.user_id not in users:
+                    processed.add(key)
+                    continue
+                await asyncio.sleep(delay)
+                # Confirm the person still has a pending request before contacting them.
+                fresh = await pending(client, peer)
+                if not any(r.user_id == request.user_id and r.date == request.date for r in fresh.importers):
+                    processed.add(key)
+                    continue
+                user = next((u for u in fresh.users if u.id == request.user_id), None)
+                if user is None or getattr(user, 'bot', False) or getattr(user, 'deleted', False):
+                    processed.add(key)
+                    continue
+                processed.add(key)
                 try:
-                    process(update, call, target, catalog, rules, custom, delay, manager, manager_chat)
-                except (KeyError, TypeError) as exc:
-                    log.warning('Некорректное обновление: %s', type(exc).__name__)
-                offset = update['update_id'] + 1
-        except APIError as exc:
-            log.warning('%s; повтор через 5 секунд', exc)
-            time.sleep(5)
-        except KeyboardInterrupt:
-            break
+                    try:
+                        await client.send_message(user, text, formatting_entities=entities, link_preview=True)
+                    except errors.RPCError as exc:
+                        if emoji and type(exc).__name__ in ('EntityBoundsInvalidError', 'PremiumAccountRequiredError', 'DocumentInvalidError', 'CustomEmojiInvalidError'):
+                            await client.send_message(user, text, formatting_entities=fallback, link_preview=True)
+                        else:
+                            raise
+                    await client(functions.messages.HideChatJoinRequestRequest(peer=peer, user_id=utils.get_input_user(user), approved=True))
+                    log.info('Welcome sent; join request approved')
+                except (errors.FloodWaitError, errors.PeerFloodError):
+                    raise
+                except errors.RPCError as exc:
+                    log.warning('Request left for manual review if still pending: %s', type(exc).__name__)
+        except errors.FloodWaitError as exc:
+            log.warning('Telegram requires a pause of %ss. Interrupted request requires manual review.', exc.seconds)
+            await asyncio.sleep(exc.seconds + 1)
+        except errors.PeerFloodError:
+            log.error('Telegram restricted messaging. Automation paused; stop service and review account status.')
+            await asyncio.Event().wait()
 
+async def main():
+    required = ('API_ID', 'API_HASH', 'TG_SESSION')
+    if any(not os.getenv(k) for k in required):
+        raise SystemExit('Set API_ID, API_HASH and TG_SESSION in Railway Variables')
+    client = TelegramClient(StringSession(os.environ['TG_SESSION']), int(os.environ['API_ID']), os.environ['API_HASH'], flood_sleep_threshold=0, request_retries=0)
+    await client.connect()
+    try:
+        if not await client.is_user_authorized():
+            raise SystemExit('Session invalid or revoked; run login.py locally again')
+        await run(client)
+    finally:
+        await client.disconnect()
 
 if __name__ == '__main__':
-    main()
+    asyncio.run(main())
